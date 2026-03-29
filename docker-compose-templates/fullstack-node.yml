@@ -1,0 +1,208 @@
+# =============================================================================
+# Full-Stack Node.js — Docker Compose (Production-Ready)
+# Stack: Node.js App + PostgreSQL 16 + Redis 7 + Nginx Reverse Proxy
+# =============================================================================
+#
+# Usage:
+#   1. Copy this file to your project root as docker-compose.yml
+#   2. Create a .env file (see env-templates/node-saas.env)
+#   3. Run: docker compose up -d
+#   4. Access your app at http://localhost (or your domain)
+#
+# Architecture:
+#   Client → Nginx (:80/:443) → Node App (:3000) → PostgreSQL (:5432)
+#                                                 → Redis (:6379)
+# =============================================================================
+
+services:
+  # ---------------------------------------------------------------------------
+  # Nginx — Reverse Proxy & Static File Server
+  # ---------------------------------------------------------------------------
+  nginx:
+    image: nginx:1.27-alpine
+    container_name: ${PROJECT_NAME:-myapp}-nginx
+    restart: unless-stopped
+    ports:
+      - "${HTTP_PORT:-80}:80"
+      - "${HTTPS_PORT:-443}:443"
+    volumes:
+      - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./nginx/conf.d:/etc/nginx/conf.d:ro
+      - ./certbot/www:/var/www/certbot:ro        # Let's Encrypt webroot
+      - ./certbot/conf:/etc/letsencrypt:ro       # SSL certificates
+      - static_files:/var/www/static:ro          # Shared static assets
+    depends_on:
+      app:
+        condition: service_healthy
+    networks:
+      - frontend
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # ---------------------------------------------------------------------------
+  # Node.js Application
+  # ---------------------------------------------------------------------------
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: production               # Multi-stage build target
+      args:
+        NODE_VERSION: 22               # LTS version
+    container_name: ${PROJECT_NAME:-myapp}-app
+    restart: unless-stopped
+    expose:
+      - "3000"                         # Only accessible within Docker network
+    env_file:
+      - .env
+    environment:
+      NODE_ENV: production
+      DATABASE_URL: postgres://${DB_USER:-postgres}:${DB_PASSWORD:?Set DB_PASSWORD}@postgres:5432/${DB_NAME:-myapp}
+      REDIS_URL: redis://redis:6379/0
+    volumes:
+      - app_uploads:/app/uploads       # Persistent file uploads
+      - static_files:/app/public       # Shared with Nginx
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - frontend
+      - backend
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://localhost:3000/health').then(r => { if (!r.ok) process.exit(1) })"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+          cpus: "1.0"
+        reservations:
+          memory: 256M
+          cpus: "0.25"
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "20m"
+        max-file: "5"
+
+  # ---------------------------------------------------------------------------
+  # PostgreSQL 16 — Primary Database
+  # ---------------------------------------------------------------------------
+  postgres:
+    image: postgres:16-alpine
+    container_name: ${PROJECT_NAME:-myapp}-postgres
+    restart: unless-stopped
+    expose:
+      - "5432"
+    environment:
+      POSTGRES_DB: ${DB_NAME:-myapp}
+      POSTGRES_USER: ${DB_USER:-postgres}
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?Set DB_PASSWORD in .env}
+      # Performance tuning (adjust for your server)
+      POSTGRES_INITDB_ARGS: "--encoding=UTF-8 --locale=C"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./init-scripts:/docker-entrypoint-initdb.d:ro   # SQL init scripts
+    networks:
+      - backend
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${DB_USER:-postgres} -d ${DB_NAME:-myapp}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+          cpus: "1.0"
+    command:
+      # PostgreSQL performance tuning for a small-to-medium app
+      - "postgres"
+      - "-c"
+      - "shared_buffers=128MB"
+      - "-c"
+      - "effective_cache_size=384MB"
+      - "-c"
+      - "work_mem=4MB"
+      - "-c"
+      - "maintenance_work_mem=64MB"
+      - "-c"
+      - "max_connections=100"
+      - "-c"
+      - "log_min_duration_statement=1000"    # Log slow queries (>1s)
+      - "-c"
+      - "log_statement=ddl"                  # Log DDL statements
+
+  # ---------------------------------------------------------------------------
+  # Redis 7 — Cache & Session Store
+  # ---------------------------------------------------------------------------
+  redis:
+    image: redis:7-alpine
+    container_name: ${PROJECT_NAME:-myapp}-redis
+    restart: unless-stopped
+    expose:
+      - "6379"
+    volumes:
+      - redis_data:/data
+    networks:
+      - backend
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+    command:
+      - "redis-server"
+      - "--maxmemory"
+      - "128mb"
+      - "--maxmemory-policy"
+      - "allkeys-lru"                        # Evict least recently used keys
+      - "--appendonly"
+      - "yes"                                # Persist data to disk
+      - "--save"
+      - "60 1000"                            # Snapshot every 60s if 1000+ writes
+    deploy:
+      resources:
+        limits:
+          memory: 192M
+          cpus: "0.5"
+
+# =============================================================================
+# Networks — Isolate frontend from backend
+# =============================================================================
+networks:
+  frontend:
+    name: ${PROJECT_NAME:-myapp}-frontend
+    driver: bridge
+  backend:
+    name: ${PROJECT_NAME:-myapp}-backend
+    driver: bridge
+    internal: true                           # No external access to backend
+
+# =============================================================================
+# Volumes — Persistent data
+# =============================================================================
+volumes:
+  postgres_data:
+    name: ${PROJECT_NAME:-myapp}-postgres-data
+  redis_data:
+    name: ${PROJECT_NAME:-myapp}-redis-data
+  app_uploads:
+    name: ${PROJECT_NAME:-myapp}-uploads
+  static_files:
+    name: ${PROJECT_NAME:-myapp}-static

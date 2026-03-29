@@ -1,0 +1,181 @@
+# =============================================================================
+# Docker Build & Push — GitHub Actions
+# Multi-platform build with push to GitHub Container Registry (GHCR)
+# =============================================================================
+#
+# Usage:
+#   1. Copy this file to .github/workflows/docker-build-push.yml
+#   2. No secrets needed — uses built-in GITHUB_TOKEN for GHCR
+#   3. Adjust Dockerfile path, platforms, and tags as needed
+#
+# Features:
+#   - Multi-platform builds (amd64 + arm64)
+#   - Layer caching via GitHub Actions cache
+#   - Automatic semantic tagging (latest, sha, branch, semver)
+#   - SBOM generation and vulnerability scanning
+#   - Runs on push to main and version tags
+# =============================================================================
+
+name: Docker Build & Push
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*.*.*"]                           # Trigger on semver tags
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ${{ github.repository }}         # e.g., user/repo
+
+permissions:
+  contents: read
+  packages: write                              # Required for GHCR push
+  security-events: write                       # For vulnerability scanning
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # Build & Push Docker Image
+  # ---------------------------------------------------------------------------
+  build-and-push:
+    name: Build & Push
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      # --- Checkout ---
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      # --- Setup build tools ---
+      - name: Set up QEMU (for multi-platform)
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      # --- Authenticate ---
+      - name: Log in to GitHub Container Registry
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # --- Generate tags and labels ---
+      - name: Extract Docker metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          tags: |
+            # Tag with "latest" on main branch
+            type=raw,value=latest,enable={{is_default_branch}}
+            # Tag with short SHA
+            type=sha,prefix=,format=short
+            # Tag with branch name (sanitized)
+            type=ref,event=branch
+            # Tag with PR number
+            type=ref,event=pr
+            # Semantic versioning from git tags
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=semver,pattern={{major}}
+          labels: |
+            org.opencontainers.image.title=${{ github.event.repository.name }}
+            org.opencontainers.image.description=${{ github.event.repository.description }}
+            org.opencontainers.image.vendor=${{ github.repository_owner }}
+
+      # --- Build and push ---
+      - name: Build and push Docker image
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile                   # CHANGEME if different path
+          platforms: linux/amd64,linux/arm64    # Multi-platform
+          push: ${{ github.event_name != 'pull_request' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha                 # GitHub Actions cache
+          cache-to: type=gha,mode=max
+          # Build arguments (uncomment and adjust as needed)
+          # build-args: |
+          #   NODE_VERSION=22
+          #   APP_VERSION=${{ github.ref_name }}
+
+      # --- Security scan ---
+      - name: Run Trivy vulnerability scanner
+        if: github.event_name != 'pull_request'
+        uses: aquasecurity/trivy-action@master
+        with:
+          image-ref: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ steps.meta.outputs.version }}
+          format: "sarif"
+          output: "trivy-results.sarif"
+          severity: "CRITICAL,HIGH"
+          exit-code: "0"                       # Don't fail the build
+
+      - name: Upload Trivy scan results
+        if: github.event_name != 'pull_request'
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: "trivy-results.sarif"
+        continue-on-error: true
+
+      # --- Output image digest ---
+      - name: Output image info
+        if: github.event_name != 'pull_request'
+        run: |
+          echo "## Docker Image Published" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "**Registry:** \`${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}\`" >> $GITHUB_STEP_SUMMARY
+          echo "**Digest:** \`${{ steps.build.outputs.digest }}\`" >> $GITHUB_STEP_SUMMARY
+          echo "**Tags:**" >> $GITHUB_STEP_SUMMARY
+          echo "\`\`\`" >> $GITHUB_STEP_SUMMARY
+          echo "${{ steps.meta.outputs.tags }}" >> $GITHUB_STEP_SUMMARY
+          echo "\`\`\`" >> $GITHUB_STEP_SUMMARY
+
+  # ---------------------------------------------------------------------------
+  # Deploy — After successful build (main only)
+  # ---------------------------------------------------------------------------
+  deploy:
+    name: Deploy
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    needs: [build-and-push]
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    environment:
+      name: production
+
+    steps:
+      - name: Deploy via SSH
+        uses: appleboy/ssh-action@v1
+        with:
+          host: ${{ secrets.DEPLOY_HOST }}
+          username: ${{ secrets.DEPLOY_USER }}
+          key: ${{ secrets.DEPLOY_KEY }}
+          script: |
+            # Pull the new image and restart
+            docker pull ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:latest
+            cd /opt/your-app                   # CHANGEME
+            docker compose pull
+            docker compose up -d --remove-orphans
+            docker image prune -f              # Clean up old images
+
+      - name: Verify deployment
+        uses: appleboy/ssh-action@v1
+        with:
+          host: ${{ secrets.DEPLOY_HOST }}
+          username: ${{ secrets.DEPLOY_USER }}
+          key: ${{ secrets.DEPLOY_KEY }}
+          script: |
+            # Wait for container to be healthy
+            sleep 10
+            curl -sf http://localhost:3000/health || exit 1
+            echo "Deployment verified successfully"

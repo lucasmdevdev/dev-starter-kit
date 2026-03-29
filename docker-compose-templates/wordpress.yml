@@ -1,0 +1,240 @@
+# =============================================================================
+# WordPress Production — Docker Compose (Production-Ready)
+# Stack: WordPress + MariaDB 11 + Redis Object Cache + Nginx
+# =============================================================================
+#
+# Usage:
+#   1. Copy this file to your project root as docker-compose.yml
+#   2. Create a .env file with the variables referenced below
+#   3. Place your nginx config in ./nginx/wordpress.conf
+#   4. Run: docker compose up -d
+#   5. Access WordPress at http://localhost (or your domain)
+#
+# Architecture:
+#   Client → Nginx (:80/:443) → WordPress/PHP-FPM (:9000) → MariaDB (:3306)
+#                                                           → Redis (:6379)
+#
+# Notes:
+#   - WordPress uses PHP-FPM (not Apache) for better performance
+#   - Redis provides persistent object caching (install WP Redis plugin)
+#   - Nginx handles SSL termination and static file serving
+# =============================================================================
+
+services:
+  # ---------------------------------------------------------------------------
+  # Nginx — Reverse Proxy, SSL & Static Files
+  # ---------------------------------------------------------------------------
+  nginx:
+    image: nginx:1.27-alpine
+    container_name: ${PROJECT_NAME:-wp}-nginx
+    restart: unless-stopped
+    ports:
+      - "${HTTP_PORT:-80}:80"
+      - "${HTTPS_PORT:-443}:443"
+    volumes:
+      - ./nginx/wordpress.conf:/etc/nginx/conf.d/default.conf:ro
+      - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+      - wordpress_files:/var/www/html:ro       # Serve static files directly
+      - ./certbot/www:/var/www/certbot:ro
+      - ./certbot/conf:/etc/letsencrypt:ro
+    depends_on:
+      wordpress:
+        condition: service_healthy
+    networks:
+      - frontend
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost/wp-login.php"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 20s
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # ---------------------------------------------------------------------------
+  # WordPress — PHP-FPM
+  # ---------------------------------------------------------------------------
+  wordpress:
+    image: wordpress:6.7-php8.3-fpm-alpine
+    container_name: ${PROJECT_NAME:-wp}-wordpress
+    restart: unless-stopped
+    expose:
+      - "9000"                                 # PHP-FPM socket
+    environment:
+      WORDPRESS_DB_HOST: mariadb:3306
+      WORDPRESS_DB_NAME: ${DB_NAME:-wordpress}
+      WORDPRESS_DB_USER: ${DB_USER:-wp_user}
+      WORDPRESS_DB_PASSWORD: ${DB_PASSWORD:?Set DB_PASSWORD in .env}
+      WORDPRESS_TABLE_PREFIX: ${WP_TABLE_PREFIX:-wp_}
+      # Security keys — generate at https://api.wordpress.org/secret-key/1.1/salt/
+      WORDPRESS_AUTH_KEY: ${WP_AUTH_KEY:-CHANGEME-generate-unique-key}
+      WORDPRESS_SECURE_AUTH_KEY: ${WP_SECURE_AUTH_KEY:-CHANGEME-generate-unique-key}
+      WORDPRESS_LOGGED_IN_KEY: ${WP_LOGGED_IN_KEY:-CHANGEME-generate-unique-key}
+      WORDPRESS_NONCE_KEY: ${WP_NONCE_KEY:-CHANGEME-generate-unique-key}
+      WORDPRESS_AUTH_SALT: ${WP_AUTH_SALT:-CHANGEME-generate-unique-salt}
+      WORDPRESS_SECURE_AUTH_SALT: ${WP_SECURE_AUTH_SALT:-CHANGEME-generate-unique-salt}
+      WORDPRESS_LOGGED_IN_SALT: ${WP_LOGGED_IN_SALT:-CHANGEME-generate-unique-salt}
+      WORDPRESS_NONCE_SALT: ${WP_NONCE_SALT:-CHANGEME-generate-unique-salt}
+      # Redis object cache
+      WORDPRESS_CONFIG_EXTRA: |
+        define('WP_REDIS_HOST', 'redis');
+        define('WP_REDIS_PORT', 6379);
+        define('WP_REDIS_DATABASE', 0);
+        define('WP_REDIS_TIMEOUT', 1);
+        define('WP_REDIS_READ_TIMEOUT', 1);
+        define('WP_CACHE', true);
+        define('WP_MEMORY_LIMIT', '256M');
+        define('WP_MAX_MEMORY_LIMIT', '512M');
+        define('DISALLOW_FILE_EDIT', true);
+        define('WP_AUTO_UPDATE_CORE', 'minor');
+        define('FORCE_SSL_ADMIN', false);
+    volumes:
+      - wordpress_files:/var/www/html
+      - ./wp-content/themes:/var/www/html/wp-content/themes  # Custom themes
+      - ./wp-content/plugins:/var/www/html/wp-content/plugins # Custom plugins
+      - ./php/uploads.ini:/usr/local/etc/php/conf.d/uploads.ini:ro
+    depends_on:
+      mariadb:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - frontend
+      - backend
+    healthcheck:
+      test: ["CMD-SHELL", "php-fpm-healthcheck || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+          cpus: "1.0"
+        reservations:
+          memory: 128M
+
+  # ---------------------------------------------------------------------------
+  # MariaDB 11 — Database
+  # ---------------------------------------------------------------------------
+  mariadb:
+    image: mariadb:11-jammy
+    container_name: ${PROJECT_NAME:-wp}-mariadb
+    restart: unless-stopped
+    expose:
+      - "3306"
+    environment:
+      MARIADB_DATABASE: ${DB_NAME:-wordpress}
+      MARIADB_USER: ${DB_USER:-wp_user}
+      MARIADB_PASSWORD: ${DB_PASSWORD:?Set DB_PASSWORD in .env}
+      MARIADB_ROOT_PASSWORD: ${DB_ROOT_PASSWORD:?Set DB_ROOT_PASSWORD in .env}
+      MARIADB_AUTO_UPGRADE: "1"
+    volumes:
+      - mariadb_data:/var/lib/mysql
+      - ./mariadb/custom.cnf:/etc/mysql/conf.d/custom.cnf:ro  # Custom config
+    networks:
+      - backend
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    command:
+      - "--character-set-server=utf8mb4"
+      - "--collation-server=utf8mb4_unicode_ci"
+      - "--innodb-buffer-pool-size=256M"
+      - "--innodb-log-file-size=64M"
+      - "--innodb-flush-log-at-trx-commit=2"   # Better performance, slight durability trade-off
+      - "--max-connections=100"
+      - "--query-cache-type=1"
+      - "--query-cache-size=32M"
+      - "--slow-query-log=1"
+      - "--long-query-time=2"
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+          cpus: "1.0"
+
+  # ---------------------------------------------------------------------------
+  # Redis 7 — Object Cache
+  # ---------------------------------------------------------------------------
+  redis:
+    image: redis:7-alpine
+    container_name: ${PROJECT_NAME:-wp}-redis
+    restart: unless-stopped
+    expose:
+      - "6379"
+    volumes:
+      - redis_data:/data
+    networks:
+      - backend
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+    command:
+      - "redis-server"
+      - "--maxmemory"
+      - "64mb"
+      - "--maxmemory-policy"
+      - "allkeys-lru"
+      - "--appendonly"
+      - "no"                                   # Object cache doesn't need persistence
+      - "--tcp-keepalive"
+      - "60"
+    deploy:
+      resources:
+        limits:
+          memory: 96M
+          cpus: "0.25"
+
+  # ---------------------------------------------------------------------------
+  # WP-CLI — WordPress Management (run manually)
+  # ---------------------------------------------------------------------------
+  wpcli:
+    image: wordpress:cli-php8.3
+    container_name: ${PROJECT_NAME:-wp}-wpcli
+    profiles: ["tools"]                        # Only starts with: docker compose --profile tools run wpcli
+    environment:
+      WORDPRESS_DB_HOST: mariadb:3306
+      WORDPRESS_DB_NAME: ${DB_NAME:-wordpress}
+      WORDPRESS_DB_USER: ${DB_USER:-wp_user}
+      WORDPRESS_DB_PASSWORD: ${DB_PASSWORD:?Set DB_PASSWORD}
+    volumes:
+      - wordpress_files:/var/www/html
+    depends_on:
+      mariadb:
+        condition: service_healthy
+    networks:
+      - backend
+    user: "33:33"                              # www-data UID:GID
+
+# =============================================================================
+# Networks
+# =============================================================================
+networks:
+  frontend:
+    name: ${PROJECT_NAME:-wp}-frontend
+    driver: bridge
+  backend:
+    name: ${PROJECT_NAME:-wp}-backend
+    driver: bridge
+    internal: true
+
+# =============================================================================
+# Volumes
+# =============================================================================
+volumes:
+  wordpress_files:
+    name: ${PROJECT_NAME:-wp}-wordpress-files
+  mariadb_data:
+    name: ${PROJECT_NAME:-wp}-mariadb-data
+  redis_data:
+    name: ${PROJECT_NAME:-wp}-redis-data

@@ -1,0 +1,246 @@
+# =============================================================================
+# Node.js CI/CD Pipeline — GitHub Actions
+# Stages: Lint → Test → Build → Deploy
+# =============================================================================
+#
+# Usage:
+#   1. Copy this file to .github/workflows/node-ci.yml in your repo
+#   2. Set the required secrets in GitHub repo settings:
+#      - DEPLOY_HOST, DEPLOY_USER, DEPLOY_KEY (for SSH deployment)
+#      - CODECOV_TOKEN (optional, for coverage uploads)
+#   3. Adjust Node version matrix and deploy step as needed
+#
+# Features:
+#   - Matrix testing across Node 20 and 22
+#   - npm dependency caching for fast installs
+#   - Parallel lint + type-check + test jobs
+#   - Coverage report upload to Codecov
+#   - Production build artifact
+#   - Deployment via SSH (easily swappable)
+# =============================================================================
+
+name: Node.js CI/CD
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+    branches: [main]
+
+# Cancel in-progress runs for the same branch/PR
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  NODE_ENV: test
+  CI: true
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # Lint & Type Check — Fast feedback
+  # ---------------------------------------------------------------------------
+  lint:
+    name: Lint & Type Check
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: "npm"
+
+      - name: Install dependencies
+        run: npm ci --ignore-scripts
+
+      - name: Run ESLint
+        run: npm run lint -- --format=compact
+
+      - name: Run TypeScript type check
+        run: npx tsc --noEmit
+        # Remove this step if not using TypeScript
+
+      - name: Check formatting (Prettier)
+        run: npx prettier --check "src/**/*.{ts,tsx,js,jsx,json,css,md}"
+        # Remove or adjust glob pattern as needed
+
+  # ---------------------------------------------------------------------------
+  # Security Audit — Check for known vulnerabilities
+  # ---------------------------------------------------------------------------
+  audit:
+    name: Security Audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: "npm"
+
+      - name: Install dependencies
+        run: npm ci --ignore-scripts
+
+      - name: Run npm audit
+        run: npm audit --audit-level=high
+        continue-on-error: true              # Don't block PR for moderate issues
+
+  # ---------------------------------------------------------------------------
+  # Test — Matrix across Node versions
+  # ---------------------------------------------------------------------------
+  test:
+    name: Test (Node ${{ matrix.node-version }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        node-version: [20, 22]
+
+    # Service containers for integration tests
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: test_db
+          POSTGRES_USER: test_user
+          POSTGRES_PASSWORD: test_password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U test_user -d test_db"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=5
+
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd="redis-cli ping"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=5
+
+    env:
+      DATABASE_URL: postgres://test_user:test_password@localhost:5432/test_db
+      REDIS_URL: redis://localhost:6379/0
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js ${{ matrix.node-version }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node-version }}
+          cache: "npm"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run database migrations
+        run: npm run db:migrate
+        # Adjust this command for your migration tool (prisma, knex, drizzle, etc.)
+
+      - name: Run tests with coverage
+        run: npm test -- --coverage --forceExit --detectOpenHandles
+        # Adjust flags based on your test runner (Jest, Vitest, etc.)
+
+      - name: Upload coverage to Codecov
+        if: matrix.node-version == 22 && github.event_name == 'push'
+        uses: codecov/codecov-action@v4
+        with:
+          token: ${{ secrets.CODECOV_TOKEN }}
+          flags: unittests
+          fail_ci_if_error: false
+
+  # ---------------------------------------------------------------------------
+  # Build — Create production artifact
+  # ---------------------------------------------------------------------------
+  build:
+    name: Build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    needs: [lint, test]
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: "npm"
+
+      - name: Install dependencies
+        run: npm ci --ignore-scripts
+
+      - name: Build production bundle
+        run: npm run build
+        env:
+          NODE_ENV: production
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-${{ github.sha }}
+          path: |
+            dist/
+            package.json
+            package-lock.json
+          retention-days: 7
+
+  # ---------------------------------------------------------------------------
+  # Deploy — Production deployment (main branch only)
+  # ---------------------------------------------------------------------------
+  deploy:
+    name: Deploy to Production
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    needs: [build]
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    environment:
+      name: production
+      url: https://your-app.example.com        # CHANGEME
+
+    steps:
+      - name: Download build artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: build-${{ github.sha }}
+
+      - name: Deploy via SSH
+        uses: appleboy/ssh-action@v1
+        with:
+          host: ${{ secrets.DEPLOY_HOST }}
+          username: ${{ secrets.DEPLOY_USER }}
+          key: ${{ secrets.DEPLOY_KEY }}
+          script: |
+            cd /var/www/your-app               # CHANGEME
+            git pull origin main
+            npm ci --production --ignore-scripts
+            npm run db:migrate
+            pm2 restart ecosystem.config.js --update-env
+
+      # Alternative: Deploy to Vercel
+      # - name: Deploy to Vercel
+      #   uses: amondnet/vercel-action@v25
+      #   with:
+      #     vercel-token: ${{ secrets.VERCEL_TOKEN }}
+      #     vercel-org-id: ${{ secrets.VERCEL_ORG_ID }}
+      #     vercel-project-id: ${{ secrets.VERCEL_PROJECT_ID }}
+      #     vercel-args: "--prod"
+
+      - name: Notify deployment
+        if: success()
+        run: |
+          echo "::notice::Deployed ${{ github.sha }} to production"
